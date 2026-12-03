@@ -6,7 +6,8 @@ type Tx = Prisma.TransactionClient;
 /** Snapshot + delete runs many queries; allow more than Prisma's 5s default. */
 export const ARCHIVE_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
-export type ArchiveReason = "USER_REMOVED" | "USER_INVITE_REVOKED" | "PLAN_DELETED";
+export type ArchiveReason =
+  "USER_REMOVED" | "USER_INVITE_REVOKED" | "PLAN_DELETED" | "ENTRY_DELETED";
 
 /** Everything that belongs to a plan, so the archived copy is complete. */
 const planSnapshotInclude = {
@@ -56,6 +57,48 @@ export async function archivePlan(tx: Tx, actorId: string, planId: string, reaso
       label: `${plan.owner.fullName} · ${plan.year}`,
       reason,
       data: toJson({ archiveVersion: 1, plan }),
+      deletedById: actorId,
+      deletedByName: await actorSummary(tx, actorId),
+    },
+  });
+}
+
+/** Snapshot one plan entry (project) into DeletedRecord. Call inside the transaction that deletes it. */
+export async function archiveEntry(tx: Tx, actorId: string, entryId: string) {
+  const entry = await tx.planEntry.findUnique({
+    where: { id: entryId },
+    include: {
+      manager: { select: { id: true, email: true, fullName: true } },
+      selfAssessment: true,
+      pmReview: {
+        include: { reviewer: { select: { id: true, email: true, fullName: true } } },
+      },
+      ...entryObjectivesInclude,
+      component: {
+        select: {
+          type: true,
+          weight: true,
+          plan: {
+            select: {
+              id: true,
+              year: true,
+              status: true,
+              owner: { select: { id: true, email: true, fullName: true } },
+            },
+          },
+        },
+      },
+    },
+  });
+  if (!entry) return null;
+
+  return tx.deletedRecord.create({
+    data: {
+      entityType: "ENTRY",
+      entityId: entry.id,
+      label: `${entry.title} · ${entry.component.plan.owner.fullName} · ${entry.component.plan.year}`,
+      reason: "ENTRY_DELETED",
+      data: toJson({ archiveVersion: 1, entry }),
       deletedById: actorId,
       deletedByName: await actorSummary(tx, actorId),
     },

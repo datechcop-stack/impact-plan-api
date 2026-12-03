@@ -69,6 +69,22 @@ export const plansRoutes: FastifyPluginAsync<{ env: Env }> = async (app, opts) =
     },
   );
 
+  app.delete(
+    "/admin/plans/:id/entries/:entryId",
+    {
+      preHandler: [
+        requireAdmin,
+        async (req) => {
+          requireCsrf(req);
+        },
+      ],
+    },
+    async (request) => {
+      const { id, entryId } = request.params as { id: string; entryId: string };
+      return service.deleteEntry(request.authUser!.id, id, entryId);
+    },
+  );
+
   app.post(
     "/admin/plans/:id/lock",
     {
