@@ -89,6 +89,7 @@ enum ReviewCycleStatus {
 enum DeletedEntityType {
   USER
   PLAN
+  ENTRY
 }
 
 enum ReviewWindowPurpose {

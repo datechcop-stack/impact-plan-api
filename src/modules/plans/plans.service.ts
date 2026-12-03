@@ -12,11 +12,11 @@ import {
   entriesForDraftSave,
   type DraftEntryInput,
 } from "../../domain/plan-component-template.js";
-import { validateWeights } from "../../domain/scoring.js";
+import { computePlanScore, validateWeights } from "../../domain/scoring.js";
 import { badRequest, conflict, notFound } from "../../lib/errors.js";
 import type { Mailer } from "../emails/mailer.js";
 import { emailDistinct, firstName, reviewStepEmailHtml } from "../emails/mailer.js";
-import { ARCHIVE_TX_OPTIONS, archivePlan } from "../archive/archive.js";
+import { ARCHIVE_TX_OPTIONS, archiveEntry, archivePlan } from "../archive/archive.js";
 import { enrollPlanInOpenYearEndWindow } from "../review-cycle/enroll-plan.js";
 
 type ComponentInput = {
@@ -368,6 +368,62 @@ export class PlansService {
         },
       });
     });
+
+    return this.getById(planId);
+  }
+
+  /**
+   * Delete one project (plan entry) at any stage, including after it was submitted, scored or
+   * finalized. A full copy is archived first. For a finalized plan the final score is
+   * recalculated from the remaining entries (null if a section is left with no scored entry).
+   */
+  async deleteEntry(actorId: string, planId: string, entryId: string) {
+    const entry = await this.db.planEntry.findFirst({
+      where: { id: entryId, component: { planId } },
+      select: { id: true, title: true, component: { select: { type: true } } },
+    });
+    if (!entry) {
+      throw notFound("Entry not found.");
+    }
+
+    await this.db.$transaction(async (tx) => {
+      const archived = await archiveEntry(tx, actorId, entryId);
+      await tx.planEntry.delete({ where: { id: entryId } });
+
+      const plan = await tx.plan.findUniqueOrThrow({
+        where: { id: planId },
+        include: { components: { include: { entries: { include: { pmReview: true } } } } },
+      });
+      let finalScore: number | null | undefined;
+      if (plan.status === "FINALIZED") {
+        const score = computePlanScore(
+          plan.components.map((c) => ({ type: c.type, weight: c.weight, enabled: c.enabled })),
+          plan.components.flatMap((c) =>
+            c.entries
+              .filter((e) => e.pmReview?.status === "REVIEWED" && e.pmReview.score != null)
+              .map((e) => ({ componentType: c.type, score: e.pmReview!.score! })),
+          ),
+        );
+        finalScore = score.isComplete ? score.finalScore : null;
+        await tx.plan.update({ where: { id: planId }, data: { finalScore } });
+      }
+
+      await tx.changeLog.create({
+        data: {
+          planId,
+          actorId,
+          action: "ENTRY_DELETED",
+          metadata: {
+            entryId,
+            title: entry.title,
+            componentType: entry.component.type,
+            planStatus: plan.status,
+            archiveId: archived?.id ?? null,
+            ...(finalScore !== undefined ? { finalScore } : {}),
+          },
+        },
+      });
+    }, ARCHIVE_TX_OPTIONS);
 
     return this.getById(planId);
   }
