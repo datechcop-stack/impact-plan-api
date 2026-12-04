@@ -68,3 +68,8 @@ export const listPlansQuerySchema = z.object({
   page: z.coerce.number().int().positive().default(1),
   pageSize: z.coerce.number().int().positive().max(100).default(20),
 });
+
+export const removeComponentSchema = z.object({
+  targetType: z.enum(["PROJECTS", "BD", "TECH_PERSONAL", "COP"]),
+  entries: z.enum(["MOVE", "DELETE"]).default("MOVE"),
+});
