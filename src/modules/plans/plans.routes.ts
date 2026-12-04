@@ -5,7 +5,12 @@ import { prisma } from "../../lib/prisma.js";
 import { requireAdmin } from "../auth/require-admin.js";
 import { requireCsrf } from "../auth/auth.routes.js";
 import { createMailer } from "../emails/mailer.js";
-import { createPlanSchema, listPlansQuerySchema, updatePlanDraftSchema } from "./plans.schemas.js";
+import {
+  createPlanSchema,
+  listPlansQuerySchema,
+  removeComponentSchema,
+  updatePlanDraftSchema,
+} from "./plans.schemas.js";
 import { PlansService } from "./plans.service.js";
 
 export const plansRoutes: FastifyPluginAsync<{ env: Env }> = async (app, opts) => {
@@ -66,6 +71,27 @@ export const plansRoutes: FastifyPluginAsync<{ env: Env }> = async (app, opts) =
       const { id, entryId } = request.params as { id: string; entryId: string };
       const body = z.object({ managerId: z.string().cuid() }).parse(request.body);
       return service.reassignEntryManager(request.authUser!.id, id, entryId, body.managerId);
+    },
+  );
+
+  app.post(
+    "/admin/plans/:id/components/:type/remove",
+    {
+      preHandler: [
+        requireAdmin,
+        async (req) => {
+          requireCsrf(req);
+        },
+      ],
+    },
+    async (request) => {
+      const { id, type } = request.params as { id: string; type: string };
+      const body = removeComponentSchema.parse(request.body);
+      return service.removeComponent(request.authUser!.id, id, {
+        type: z.enum(["PROJECTS", "BD", "TECH_PERSONAL", "COP"]).parse(type),
+        targetType: body.targetType,
+        entries: body.entries,
+      });
     },
   );
 

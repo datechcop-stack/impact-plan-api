@@ -1,4 +1,4 @@
-import type { ComponentType, PrismaClient } from "@prisma/client";
+import type { ComponentType, Prisma, PrismaClient } from "@prisma/client";
 import { applyTransition, isReviewStage } from "../../domain/lifecycle.js";
 import {
   assertObjectivesValid,
@@ -390,23 +390,7 @@ export class PlansService {
       const archived = await archiveEntry(tx, actorId, entryId);
       await tx.planEntry.delete({ where: { id: entryId } });
 
-      const plan = await tx.plan.findUniqueOrThrow({
-        where: { id: planId },
-        include: { components: { include: { entries: { include: { pmReview: true } } } } },
-      });
-      let finalScore: number | null | undefined;
-      if (plan.status === "FINALIZED") {
-        const score = computePlanScore(
-          plan.components.map((c) => ({ type: c.type, weight: c.weight, enabled: c.enabled })),
-          plan.components.flatMap((c) =>
-            c.entries
-              .filter((e) => e.pmReview?.status === "REVIEWED" && e.pmReview.score != null)
-              .map((e) => ({ componentType: c.type, score: e.pmReview!.score! })),
-          ),
-        );
-        finalScore = score.isComplete ? score.finalScore : null;
-        await tx.plan.update({ where: { id: planId }, data: { finalScore } });
-      }
+      const { status: planStatus, finalScore } = await recomputeFinalScoreIfFinalized(tx, planId);
 
       await tx.changeLog.create({
         data: {
@@ -417,8 +401,94 @@ export class PlansService {
             entryId,
             title: entry.title,
             componentType: entry.component.type,
-            planStatus: plan.status,
+            planStatus,
             archiveId: archived?.id ?? null,
+            ...(finalScore !== undefined ? { finalScore } : {}),
+          },
+        },
+      });
+    }, ARCHIVE_TX_OPTIONS);
+
+    return this.getById(planId);
+  }
+
+  /**
+   * Remove a section (e.g. BD) that was assigned by mistake. Its weight moves to another active
+   * section so weights still total 100. Its projects either move to that section with their
+   * self-assessments and PM scores, or are deleted (each archived first).
+   */
+  async removeComponent(
+    actorId: string,
+    planId: string,
+    input: { type: ComponentType; targetType: ComponentType; entries: "MOVE" | "DELETE" },
+  ) {
+    if (input.type === input.targetType) {
+      throw badRequest("Choose a different section to receive the weight.");
+    }
+    const plan = await this.db.plan.findUnique({
+      where: { id: planId },
+      include: { components: { include: { entries: { select: { id: true } } } } },
+    });
+    if (!plan) {
+      throw notFound("Plan not found.");
+    }
+    const source = plan.components.find((c) => c.type === input.type);
+    const target = plan.components.find((c) => c.type === input.targetType);
+    if (!source || !source.enabled) {
+      throw badRequest("That section is not active on this plan.");
+    }
+    if (!target || !target.enabled) {
+      throw badRequest("The section receiving the weight must be active on this plan.");
+    }
+
+    const entryIds = source.entries.map((entry) => entry.id);
+    await this.db.$transaction(async (tx) => {
+      const archiveIds: string[] = [];
+      if (input.entries === "MOVE") {
+        const lastSort = await tx.planEntry.aggregate({
+          where: { componentId: target.id },
+          _max: { sortOrder: true },
+        });
+        const offset = (lastSort._max.sortOrder ?? -1) + 1;
+        for (const [index, entryId] of entryIds.entries()) {
+          await tx.planEntry.update({
+            where: { id: entryId },
+            data: { componentId: target.id, sortOrder: offset + index },
+          });
+        }
+      } else {
+        for (const entryId of entryIds) {
+          const archived = await archiveEntry(tx, actorId, entryId);
+          if (archived) archiveIds.push(archived.id);
+        }
+        await tx.planEntry.deleteMany({ where: { id: { in: entryIds } } });
+      }
+
+      await tx.planComponent.update({
+        where: { id: source.id },
+        data: { enabled: false, weight: 0 },
+      });
+      await tx.planComponent.update({
+        where: { id: target.id },
+        data: { weight: target.weight + source.weight },
+      });
+
+      const { finalScore } = await recomputeFinalScoreIfFinalized(tx, planId);
+      await tx.changeLog.create({
+        data: {
+          planId,
+          actorId,
+          action: "COMPONENT_REMOVED",
+          metadata: {
+            componentType: source.type,
+            weight: source.weight,
+            weightMovedTo: target.type,
+            targetWeightBefore: target.weight,
+            targetWeightAfter: target.weight + source.weight,
+            entries: input.entries,
+            entryIds,
+            archiveIds,
+            planStatus: plan.status,
             ...(finalScore !== undefined ? { finalScore } : {}),
           },
         },
@@ -919,4 +989,29 @@ export class PlansService {
       weight: c.weight,
     }));
   }
+}
+
+/**
+ * For a finalized plan, recalculate the stored final score from the active sections and their
+ * PM scores (null when a section has no scored project). Other stages compute it live.
+ */
+async function recomputeFinalScoreIfFinalized(tx: Prisma.TransactionClient, planId: string) {
+  const plan = await tx.plan.findUniqueOrThrow({
+    where: { id: planId },
+    include: { components: { include: { entries: { include: { pmReview: true } } } } },
+  });
+  if (plan.status !== "FINALIZED") {
+    return { status: plan.status, finalScore: undefined };
+  }
+  const score = computePlanScore(
+    plan.components.map((c) => ({ type: c.type, weight: c.weight, enabled: c.enabled })),
+    plan.components.flatMap((c) =>
+      c.entries
+        .filter((e) => e.pmReview?.status === "REVIEWED" && e.pmReview.score != null)
+        .map((e) => ({ componentType: c.type, score: e.pmReview!.score! })),
+    ),
+  );
+  const finalScore = score.isComplete ? score.finalScore : null;
+  await tx.plan.update({ where: { id: planId }, data: { finalScore } });
+  return { status: plan.status, finalScore };
 }
